@@ -57,6 +57,8 @@ public class ClipCreatorPlugin implements ApplicationContextAware, IStreamListen
 
 	private Map<String, ReentrantLock> streamLocks = new ConcurrentHashMap<>();
 
+	private final Semaphore pendingRangeExports = new Semaphore(8);
+
 	private volatile Semaphore conversionSlots = new Semaphore(defaultConcurrency());
 
 	private volatile int maxConcurrentClips = defaultConcurrency();
@@ -357,42 +359,78 @@ public class ClipCreatorPlugin implements ApplicationContextAware, IStreamListen
 		return doConvert(broadcast, startTime, endTime, updateLastMp4CreateTime, true);
 	}
 	public Mp4CreationResponse convertHlsToMp4Range(Broadcast broadcast, long startTimeMs, long endTimeMs) {
-		return doConvert(broadcast, startTimeMs, endTimeMs, false, false);
+		if (!pendingRangeExports.tryAcquire()) {
+			return rangeExportBusy();
+		}
+		try {
+			return doConvert(broadcast, startTimeMs, endTimeMs, false, false);
+		} finally {
+			pendingRangeExports.release();
+		}
 	}
 
 	public Mp4CreationResponse convertHlsToMp4RangeAsync(Broadcast broadcast, long startTimeMs, long endTimeMs) {
-		String streamId = broadcast.getStreamId();
-
-		ConversionInput input = prepareConversion(broadcast, startTimeMs, endTimeMs);
-		if (!input.isReady()) {
-			Mp4CreationResponse failure = new Mp4CreationResponse();
-			failure.setMessage(input.failureMessage);
-			return failure;
+		if (!pendingRangeExports.tryAcquire()) {
+			return rangeExportBusy();
 		}
+		boolean queued = false;
+		try {
+			ConversionInput input = prepareConversion(broadcast, startTimeMs, endTimeMs, true);
+			if (!input.isReady() || !registerProcessingVod(broadcast, input.vodId, input.mp4FilePath, startTimeMs)) {
+				Mp4CreationResponse failure = new Mp4CreationResponse();
+				failure.setMessage(input.isReady() ? "Could not register the clip recording." : input.failureMessage);
+				return failure;
+			}
 
-		registerProcessingVod(broadcast, input.vodId, input.mp4FilePath, startTimeMs);
+			var job = vertx.executeBlocking(() -> {
+				runRangeExport(broadcast, input, startTimeMs, endTimeMs);
+				return null;
+			}, false);
+			queued = true;
+			job.onComplete(result -> {
+				pendingRangeExports.release();
+				if (result.failed()) {
+					logger.error("Async range MP4 creation failed for stream {} vodId {}",
+							broadcast.getStreamId(), input.vodId, result.cause());
+				}
+			});
 
-		vertx.executeBlocking(() -> {
-			Mp4CreationResponse jobResult = runConversion(broadcast, input, startTimeMs, endTimeMs, false, false);
+			Mp4CreationResponse response = new Mp4CreationResponse(null, input.vodId);
+			response.setSuccess(true);
+			return response;
+		} finally {
+			if (!queued) {
+				pendingRangeExports.release();
+			}
+		}
+	}
 
-			String status = jobResult.isSuccess() ? VoD.PROCESS_STATUS_FINISHED : VoD.PROCESS_STATUS_FAILED;
+	private void runRangeExport(Broadcast broadcast, ConversionInput input, long startTimeMs, long endTimeMs) {
+		boolean success = false;
+		try {
+			Mp4CreationResponse result = runConversion(broadcast, input, startTimeMs, endTimeMs, false, false);
+			success = result.isSuccess();
+			if (!success) {
+				logger.warn("Could not export clip {} for stream {}: {}",
+						input.vodId, broadcast.getStreamId(), result.getMessage());
+			}
+		} finally {
+			String status = success ? VoD.PROCESS_STATUS_FINISHED : VoD.PROCESS_STATUS_FAILED;
 			if (!dataStore.updateVoDProcessStatus(input.vodId, status)) {
-				logger.warn("Could not update VoD {} process status to {} for stream {}", input.vodId, status, streamId);
+				logger.warn("Could not update VoD {} process status to {} for stream {}",
+						input.vodId, status, broadcast.getStreamId());
 			}
-			if (!jobResult.isSuccess()) {
-				logger.error("Async range MP4 creation failed for stream {} vodId {}: {}", streamId, input.vodId, jobResult.getMessage());
-			}
-			return null;
-		}, false);
+		}
+	}
 
-		Mp4CreationResponse response = new Mp4CreationResponse(null, input.vodId);
-		response.setSuccess(true);
-		response.setMessage("MP4 creation started for stream " + streamId);
-		return response;
+	private Mp4CreationResponse rangeExportBusy() {
+		Mp4CreationResponse failure = new Mp4CreationResponse();
+		failure.setMessage("Clip export queue is full. Try again after an export finishes.");
+		return failure;
 	}
 
 	private Mp4CreationResponse doConvert(Broadcast broadcast, long startTime, long endTime, boolean updateLastMp4CreateTime, boolean deleteSegmentsAfter) {
-		ConversionInput input = prepareConversion(broadcast, startTime, endTime);
+		ConversionInput input = prepareConversion(broadcast, startTime, endTime, !deleteSegmentsAfter);
 		if (!input.isReady()) {
 			Mp4CreationResponse response = new Mp4CreationResponse();
 			response.setMessage(input.failureMessage);
@@ -401,7 +439,7 @@ public class ClipCreatorPlugin implements ApplicationContextAware, IStreamListen
 		return runConversion(broadcast, input, startTime, endTime, updateLastMp4CreateTime, deleteSegmentsAfter);
 	}
 
-	private ConversionInput prepareConversion(Broadcast broadcast, long startTime, long endTime) {
+	private ConversionInput prepareConversion(Broadcast broadcast, long startTime, long endTime, boolean exactRange) {
 		String streamId = broadcast.getStreamId();
 		ConversionInput input = new ConversionInput();
 
@@ -412,6 +450,17 @@ public class ClipCreatorPlugin implements ApplicationContextAware, IStreamListen
 			return input;
 		}
 
+		if (exactRange) {
+			try {
+				if (!m3u8File.toPath().toRealPath().startsWith(Path.of(streamsFolder).toRealPath())) {
+					throw new IOException("Playlist is outside the streams directory.");
+				}
+			} catch (IOException e) {
+				input.failureMessage = "The selected stream has no available playlist.";
+				return input;
+			}
+		}
+
 		MediaPlaylist playList = readPlaylist(m3u8File);
 		if (playList == null) {
 			logger.error("No HLS playlist found for stream {} from the file:{}", streamId, m3u8File.getAbsolutePath());
@@ -419,18 +468,26 @@ public class ClipCreatorPlugin implements ApplicationContextAware, IStreamListen
 			return input;
 		}
 
-		ArrayList<File> tsFilesToMerge = getSegmentFilesWithinTimeRange(playList, startTime, endTime, m3u8File);
-		if (tsFilesToMerge.isEmpty()) {
-			logger.info("No segment file found for stream {} between {} and {}", streamId,
-					dateFormat.format(new Date(startTime)), dateFormat.format(new Date(endTime)));
-			input.failureMessage = "No segment file found for stream " + streamId + " between "
-					+ dateFormat.format(new Date(startTime)) + " and " + dateFormat.format(new Date(endTime));
-			return input;
+		input.exactRange = exactRange;
+		if (exactRange) {
+			try {
+				var segments = ClipRangeSegments.select(playList, m3u8File.toPath(), startTime, endTime);
+				input.tsFiles = segments.files();
+				input.firstSegmentPdtMs = segments.startTime();
+			} catch (IOException e) {
+				logger.warn("Cannot select retained segments for {}: {}", streamId, e.getMessage());
+				input.failureMessage = "The selected range is incomplete or outside the retained video.";
+				return input;
+			}
+		} else {
+			input.tsFiles = getSegmentFilesWithinTimeRange(playList, startTime, endTime, m3u8File);
+			input.firstSegmentPdtMs = getFirstSegmentPdtMs(playList, startTime, endTime);
+			if (input.tsFiles.isEmpty()) {
+				input.failureMessage = "No segment file found for stream " + streamId;
+				return input;
+			}
 		}
-
 		input.m3u8File = m3u8File;
-		input.tsFiles = tsFilesToMerge;
-		input.firstSegmentPdtMs = getFirstSegmentPdtMs(playList, startTime, endTime);
 		input.vodId = RandomStringUtils.randomAlphanumeric(24);
 		input.mp4FilePath = m3u8File.getParentFile().getAbsolutePath() + File.separator + input.vodId + ".mp4";
 		return input;
@@ -480,13 +537,17 @@ public class ClipCreatorPlugin implements ApplicationContextAware, IStreamListen
 
 		try {
 			logger.info("number of ts files: {} for streamId:{} and startTime:{}", input.tsFiles.size(), streamId, dateFormat.format(new Date(startTime)));
-			File tsFileListTextFile = writeTsFilePathsToTxt(input.m3u8File, input.tsFiles);
-
-			//the concat begins at the first selected segment, which may start slightly before the
-			//requested startTime - trim against that, not against startTime, or the tail comes up short
-			long contentStartMs = input.firstSegmentPdtMs > 0 ? input.firstSegmentPdtMs : startTime;
-
-			if (ClipCreatorConverter.createMp4(tsFileListTextFile, input.mp4FilePath, contentStartMs, endTime))
+			boolean converted;
+			if (input.exactRange) {
+				ExactClipConverter.export(input.tsFiles, Path.of(input.mp4FilePath),
+						startTime - input.firstSegmentPdtMs, endTime - startTime);
+				converted = true;
+			} else {
+				File tsFileListTextFile = writeTsFilePathsToTxt(input.m3u8File, input.tsFiles);
+				long contentStartMs = input.firstSegmentPdtMs > 0 ? input.firstSegmentPdtMs : startTime;
+				converted = ClipCreatorConverter.createMp4(tsFileListTextFile, input.mp4FilePath, contentStartMs, endTime);
+			}
+			if (converted)
 			{
 				File mp4File = new File(input.mp4FilePath);
 
@@ -530,7 +591,7 @@ public class ClipCreatorPlugin implements ApplicationContextAware, IStreamListen
 		return response;
 	}
 
-	private void registerProcessingVod(Broadcast broadcast, String vodId, String mp4FilePath, long startTime) {
+	private boolean registerProcessingVod(Broadcast broadcast, String vodId, String mp4FilePath, long startTime) {
 		String relativePath = AntMediaApplicationAdapter.getRelativePath(mp4FilePath);
 		String vodName = new File(mp4FilePath).getName();
 		String streamName = broadcast.getName() != null ? broadcast.getName() : broadcast.getStreamId();
@@ -539,9 +600,7 @@ public class ClipCreatorPlugin implements ApplicationContextAware, IStreamListen
 				System.currentTimeMillis(), startTime, 0, 0, VoD.STREAM_VOD, vodId, null);
 		placeholder.setProcessStatus(VoD.PROCESS_STATUS_PROCESSING);
 
-		if (dataStore.addVod(placeholder) == null) {
-			logger.warn("Could not register placeholder VoD {} for stream {}", vodId, broadcast.getStreamId());
-		}
+		return dataStore.addVod(placeholder) != null;
 	}
 
 	/** Prepared inputs for a conversion, computed synchronously before the ffmpeg step runs. */
@@ -549,6 +608,7 @@ public class ClipCreatorPlugin implements ApplicationContextAware, IStreamListen
 		File m3u8File;
 		ArrayList<File> tsFiles;
 		long firstSegmentPdtMs = -1;
+		boolean exactRange;
 		String vodId;
 		String mp4FilePath;
 		String failureMessage;

@@ -1,7 +1,10 @@
 package io.antmedia.rest;
 
+import io.antmedia.AntMediaApplicationAdapter;
+import io.antmedia.StreamIdValidator;
 import io.antmedia.datastore.db.types.Broadcast;
 import io.antmedia.plugin.ClipCreatorPlugin;
+import io.antmedia.plugin.ClipRecordingCoverage;
 import io.antmedia.plugin.Mp4CreationResponse;
 import io.antmedia.rest.model.Result;
 import io.lindstrom.m3u8.model.MediaPlaylist;
@@ -104,6 +107,13 @@ public class ClipCreatorRestService {
 	{
 		ClipCreatorPlugin clipCreator = getPluginApp();
 
+		if (!StreamIdValidator.isStreamIdValid(streamId)) {
+			return Response.status(Status.BAD_REQUEST).entity(new Result(false, "Invalid stream ID.")).build();
+		}
+		if (startTimestamp <= 0) {
+			return Response.status(Status.BAD_REQUEST)
+					.entity(new Result(false, "startTimestamp must be positive")).build();
+		}
 		if (endTimestamp <= startTimestamp) {
 			return Response.status(Status.BAD_REQUEST)
 					.entity(new Result(false, "endTimestamp must be greater than startTimestamp")).build();
@@ -116,11 +126,10 @@ public class ClipCreatorRestService {
 		}
 
 		int maxClipDurationSeconds = clipCreator.getClipCreatorSettings().getMaxClipDurationSeconds();
-		long requestedDurationSeconds = (endTimestamp - startTimestamp) / 1000;
-		if (requestedDurationSeconds > maxClipDurationSeconds) {
+		long requestedDurationMs = endTimestamp - startTimestamp;
+		if (requestedDurationMs > 1000L * maxClipDurationSeconds) {
 			return Response.status(Status.BAD_REQUEST)
-					.entity(new Result(false, "Requested clip duration " + requestedDurationSeconds
-							+ "s exceeds maxClipDurationSeconds=" + maxClipDurationSeconds
+					.entity(new Result(false, "Requested clip duration exceeds maxClipDurationSeconds=" + maxClipDurationSeconds
 							+ ". Raise the plugin setting if you need longer clips.")).build();
 		}
 
@@ -161,6 +170,49 @@ public class ClipCreatorRestService {
 				+ ". Poll the returned vodId or wait for the vodReady webhook for completion.");
 		result.setDataId(response.getVodId());
 		return Response.status(Status.ACCEPTED).entity(result).build();
+	}
+
+	@GET
+	@Path("/mp4/{streamId}/recording-range")
+	@Produces(MediaType.APPLICATION_JSON)
+	public Response recordingCoverage(@PathParam("streamId") String streamId, @QueryParam("from") long from) {
+		long now = System.currentTimeMillis();
+		if (from <= 0 || from > now || !StreamIdValidator.isStreamIdValid(streamId)) {
+			return Response.status(Status.BAD_REQUEST).build();
+		}
+		var plugin = getPluginApp();
+		Broadcast stream = plugin.getDataStore().get(streamId);
+		if (stream == null) {
+			return Response.status(Status.NOT_FOUND).build();
+		}
+		var coverage = ClipRecordingCoverage.read((AntMediaApplicationAdapter) plugin.getApplication(), stream, from, now);
+		return Response.ok(coverage).header("Cache-Control", "no-store").build();
+	}
+
+	@POST
+	@Path("/mp4/{streamId}/recording-range")
+	@Produces(MediaType.APPLICATION_JSON)
+	public Response createRecordingClip(@PathParam("streamId") String streamId,
+			@QueryParam("startTimestamp") long start, @QueryParam("endTimestamp") long end) {
+		long now = System.currentTimeMillis();
+		if (start <= 0 || end <= start || end > now || !StreamIdValidator.isStreamIdValid(streamId)) {
+			return createMp4Range(streamId, start, end, false);
+		}
+		var plugin = getPluginApp();
+		Broadcast stream = plugin.getDataStore().get(streamId);
+		if (stream == null) {
+			return Response.status(Status.NOT_FOUND).build();
+		}
+		var coverage = ClipRecordingCoverage.read((AntMediaApplicationAdapter) plugin.getApplication(), stream, start, now);
+		if (!coverage.recordingEnabled()) {
+			return Response.status(Status.CONFLICT)
+					.entity(new Result(false, "Recording is turned off for this camera.")).build();
+		}
+		if (coverage.ranges().stream().noneMatch(range -> range.start() <= start && range.end() >= end)) {
+			return Response.status(Status.CONFLICT)
+					.entity(new Result(false, "Choose a range within the recorded footage.")).build();
+		}
+		return createMp4Range(streamId, start, end, false);
 	}
 
 	private static String rangeFailureMessage(Mp4CreationResponse response) {

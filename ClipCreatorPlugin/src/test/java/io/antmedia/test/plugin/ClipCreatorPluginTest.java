@@ -348,9 +348,8 @@ public class ClipCreatorPluginTest {
 
 		plugin.setClipCreatorSettings(new ClipCreatorSettings());
 
-		// PDTs in the test fixture playlist (see testGetSegmentFilesWithinTimeRange) span ~1727644047000.
-		// Pick a range that covers them so segments are found and an MP4 is produced.
-		long startMs = 1727644047000L;
+		// Start inside the first retained segment so the converter has to trim its lead-in.
+		long startMs = 1727644047762L;
 		long endMs = 1727644051862L;
 
 		Mp4CreationResponse response = plugin.convertHlsToMp4Range(broadcast, startMs, endMs);
@@ -393,7 +392,7 @@ public class ClipCreatorPluginTest {
 
 		plugin.setClipCreatorSettings(new ClipCreatorSettings());
 
-		long startMs = 1727644047000L;
+		long startMs = 1727644047762L;
 		long endMs = 1727644051862L;
 
 		Mp4CreationResponse response = plugin.convertHlsToMp4RangeAsync(broadcast, startMs, endMs);
@@ -657,7 +656,7 @@ public class ClipCreatorPluginTest {
 		settings.setDeleteHLSFilesAfterCreatedMp4(true);
 		plugin.setClipCreatorSettings(settings);
 
-		Mp4CreationResponse response = plugin.convertHlsToMp4Range(broadcast, 1727644047000L, 1727644051862L);
+		Mp4CreationResponse response = plugin.convertHlsToMp4Range(broadcast, 1727644047762L, 1727644051862L);
 
 		assertTrue(response.isSuccess());
 		verify(plugin, never()).deleteFiles(Mockito.any());
