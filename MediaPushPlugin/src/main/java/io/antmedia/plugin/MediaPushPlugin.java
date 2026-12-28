@@ -4,7 +4,9 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.InetAddress;
 import java.net.MalformedURLException;
+import java.net.NetworkInterface;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
@@ -23,6 +25,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import org.apache.http.client.config.RequestConfig;
 import org.apache.http.client.methods.HttpUriRequest;
 import org.apache.http.client.methods.RequestBuilder;
 import org.apache.http.impl.client.CloseableHttpClient;
@@ -122,6 +125,11 @@ public class MediaPushPlugin implements ApplicationContextAware, IStreamListener
 					"--start-fullscreen");
 
 	public static final int TIMEOUT_IN_SECONDS = 30;
+
+	private static final int FORWARD_CONNECT_TIMEOUT_MS = 5000;
+
+	//the other node may wait TIMEOUT_IN_SECONDS for the driver to stop before it responds
+	private static final int FORWARD_READ_TIMEOUT_MS = (TIMEOUT_IN_SECONDS + 10) * 1000;
 
 
 	@Override
@@ -412,14 +420,21 @@ public class MediaPushPlugin implements ApplicationContextAware, IStreamListener
 		return ip.matches("^((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)$");
 	}
 
+	/**
+	 * Forwarding the stop request to this node makes it call itself until all HTTP threads are blocked
+	 */
+	boolean isThisNode(String ip) throws IOException {
+		return NetworkInterface.getByInetAddress(InetAddress.getByName(ip)) != null
+				|| ip.equals(getApplication().getServerSettings().getHostAddress());
+	}
+
 	public boolean forwardMediaPushStopRequest(String streamId, String ip) {
 
 
 		boolean result = false;
 		AntMediaApplicationAdapter appAdapter = getApplication();
 		logger.info("forwarding media push stop request to {}", ip);
-		try {
-			CloseableHttpClient client = HttpClients.custom().setRedirectStrategy(new LaxRedirectStrategy()).build();
+		try (CloseableHttpClient client = HttpClients.custom().setRedirectStrategy(new LaxRedirectStrategy()).build()) {
 
 			String url = "http://" + ip + ":" + appAdapter.getServerSettings().getDefaultHttpPort()
 					+ applicationContext.getApplicationName() + "/rest/v1/media-push/stop/" + streamId;
@@ -430,12 +445,16 @@ public class MediaPushPlugin implements ApplicationContextAware, IStreamListener
 			HttpUriRequest post = RequestBuilder.post().setUri(url)
 					.setHeader(HttpHeaders.CONTENT_TYPE, "application/json")
 					.setHeader(TokenFilterManager.TOKEN_HEADER_FOR_NODE_COMMUNICATION, jwtToken)
+					.setConfig(RequestConfig.custom()
+							.setConnectTimeout(FORWARD_CONNECT_TIMEOUT_MS)
+							.setSocketTimeout(FORWARD_READ_TIMEOUT_MS)
+							.build())
 					.build();
 
-			CloseableHttpResponse response = client.execute(post);
-
-			String content = EntityUtils.toString(response.getEntity());
-
+			String content;
+			try (CloseableHttpResponse response = client.execute(post)) {
+				content = EntityUtils.toString(response.getEntity());
+			}
 
 			Result resultResponse = gson.fromJson(content, Result.class);
 
@@ -467,7 +486,7 @@ public class MediaPushPlugin implements ApplicationContextAware, IStreamListener
 					JsonObject jsonObject = JsonParser.parseString(metaData).getAsJsonObject();
 					String driverIp = jsonObject.get(ORIGIN_IP_OF_DRIVER).getAsString();
 
-					if (isValidIP(driverIp) && forwardMediaPushStopRequest(streamId, driverIp)) {
+					if (isValidIP(driverIp) && !isThisNode(driverIp) && forwardMediaPushStopRequest(streamId, driverIp)) {
 						result.setSuccess(true);
 						return result;
 					}

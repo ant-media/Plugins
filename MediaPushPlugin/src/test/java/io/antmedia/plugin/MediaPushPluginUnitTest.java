@@ -22,8 +22,11 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.http.Header;
 import org.apache.http.HttpEntity;
 import org.apache.http.StatusLine;
+import org.apache.http.client.config.RequestConfig;
 import org.apache.http.client.methods.CloseableHttpResponse;
+import org.apache.http.client.methods.Configurable;
 import org.apache.http.client.methods.HttpUriRequest;
+import org.apache.http.entity.StringEntity;
 import org.apache.http.impl.client.HttpClientBuilder;
 import org.apache.http.impl.client.LaxRedirectStrategy;
 import org.json.simple.JSONObject;
@@ -578,7 +581,9 @@ public class MediaPushPluginUnitTest  {
         assertFalse(result.isSuccess());
         
         
-        jsObject.put(MediaPushPlugin.ORIGIN_IP_OF_DRIVER, "127.0.0.1");
+        mockHostAddress(plugin, "10.2.1.0");
+        jsObject.put(MediaPushPlugin.ORIGIN_IP_OF_DRIVER, "54.36.24.133");
+        doReturn(false).when(plugin).forwardMediaPushStopRequest(Mockito.anyString(), Mockito.anyString());
         when(broadcast.getMetaData()).thenReturn(jsObject.toJSONString());
         result = plugin.stopMediaPush(streamId);
         verify(plugin, times(2)).isValidIP(Mockito.anyString());
@@ -593,6 +598,38 @@ public class MediaPushPluginUnitTest  {
         assertTrue(result.isSuccess());
         
 
+    }
+
+    private static void mockHostAddress(MediaPushPlugin plugin, String hostAddress) {
+        AntMediaApplicationAdapter adapter = mock(AntMediaApplicationAdapter.class);
+        ServerSettings settings = mock(ServerSettings.class);
+        doReturn(adapter).when(plugin).getApplication();
+        doReturn(settings).when(adapter).getServerSettings();
+        doReturn(hostAddress).when(settings).getHostAddress();
+    }
+
+    @Test
+    public void testStopIsNotForwardedToThisNode() {
+        String streamId = "stream1";
+        MediaPushPlugin plugin = spy(new MediaPushPlugin());
+        mockHostAddress(plugin, "54.36.24.133");
+        doReturn(true).when(plugin).forwardMediaPushStopRequest(anyString(), anyString());
+        Broadcast broadcast = mock(Broadcast.class);
+        doReturn(broadcast).when(plugin).getBroadcast(streamId);
+
+        //host address of this node and an address of a local network interface
+        for (String ownIp : Arrays.asList("54.36.24.133", "127.0.0.1")) {
+            doReturn("{\"driverIp\":\"" + ownIp + "\"}").when(broadcast).getMetaData();
+            Result result = plugin.stopMediaPush(streamId);
+            assertFalse(result.isSuccess());
+            assertEquals("Driver does not exist for stream id: " + streamId, result.getMessage());
+        }
+        verify(plugin, never()).forwardMediaPushStopRequest(anyString(), anyString());
+
+        //another node
+        doReturn("{\"driverIp\":\"54.36.24.134\"}").when(broadcast).getMetaData();
+        assertTrue(plugin.stopMediaPush(streamId).isSuccess());
+        verify(plugin).forwardMediaPushStopRequest(streamId, "54.36.24.134");
     }
 
     @Test
@@ -633,6 +670,7 @@ public class MediaPushPluginUnitTest  {
     public void testStopRequestForward() throws IOException, URISyntaxException {
         String streamId = "stream1";
         MediaPushPlugin plugin = spy(new MediaPushPlugin());
+        mockHostAddress(plugin, "10.2.1.0");
         doReturn(null).when(plugin).getBroadcast(anyString());
         Result result = plugin.stopMediaPush(streamId);
         assertEquals(result.getMessage(),"Driver does not exist for stream id: "+streamId);
@@ -701,8 +739,11 @@ public class MediaPushPluginUnitTest  {
         doReturn(statusLine).when(response).getStatusLine();
         doReturn(200).when(statusLine).getStatusCode();
         doReturn(response).when(mockHttpClient).execute(any());
+        doReturn(new StringEntity("{\"success\":true}")).when(response).getEntity();
 
-        plugin.forwardMediaPushStopRequest(streamId,"127.0.0.1");
+        assertTrue(plugin.forwardMediaPushStopRequest(streamId,"127.0.0.1"));
+        verify(response).close();
+        verify(mockHttpClient).close();
 
         ArgumentCaptor<HttpUriRequest> requestCaptor = ArgumentCaptor.forClass(HttpUriRequest.class);
         verify(mockHttpClient).execute(requestCaptor.capture());
@@ -712,6 +753,11 @@ public class MediaPushPluginUnitTest  {
         assertEquals(capturedRequest.getURI(),url);
         Header[] header = capturedRequest.getHeaders(TokenFilterManager.TOKEN_HEADER_FOR_NODE_COMMUNICATION);
         assertEquals("test", header[0].getValue());
+
+        RequestConfig config = ((Configurable) capturedRequest).getConfig();
+        assertTrue(config.getConnectTimeout() > 0);
+        //stop may take TIMEOUT_IN_SECONDS on the other node
+        assertTrue(config.getSocketTimeout() > MediaPushPlugin.TIMEOUT_IN_SECONDS * 1000);
 
         jwtStaticMock.close();
         httpClientStaticMock.close();
