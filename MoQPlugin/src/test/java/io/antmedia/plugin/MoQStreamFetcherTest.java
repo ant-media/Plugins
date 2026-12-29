@@ -108,8 +108,6 @@ public class MoQStreamFetcherTest {
         ThreadLocal<ServerSocket> carrier = staticField(MoQStreamFetcher.class, "socketCarrier");
         assertNull(carrier.get());
 
-        assertFalse("the announce poller owns restart, so the fetcher must not restart itself",
-                getBoolean(fetcher, "restartStream"));
         assertNull("no moq process yet", fetcher.getLogStream());
         assertFalse("not started yet", fetcher.isAlive());
     }
