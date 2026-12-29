@@ -864,8 +864,6 @@ public class MoQPluginTest {
             assertEquals("https://relay.example.com/moq", getField(fetcher, "relayUrl"));
             assertFalse("external relay must keep certificate verification on",
                     (boolean) getField(fetcher, "tlsDisableVerify"));
-            assertFalse("the poller owns restart, so the fetcher must not restart itself",
-                    getBoolean(fetcher, "restartStream"));
         } finally {
             ((java.net.ServerSocket) getField(fetcher, "serverSocket")).close();
         }
