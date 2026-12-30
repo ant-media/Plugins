@@ -74,7 +74,6 @@ public class MoQStreamFetcher extends StreamFetcher implements StreamFetcher.Sta
         this.relayUrl = relayUrl;
         this.tlsDisableVerify = tlsDisableVerify;
 
-        setRestartStream(false); // poller owns restart logic
         initialize(vertx.getOrCreateContext(), workerPool, this);
     }
 
